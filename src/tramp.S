@@ -58,6 +58,7 @@ tr_vs:
 	sw $a3, 32($sp)
 	bltz $a0, 1f
 	sw $a0, 20($sp)
+	move $a0, $ra                 # on_vs(부른 자리) — 필드 주 루프 판정(jal 지연 슬롯에선 $ra 가 이미 새 값)
 	jal on_vs
 	nop
 1:
@@ -111,6 +112,7 @@ tr_disp:
 	sw $a0, 20($sp)
 	sw $a1, 24($sp)
 	sw $a2, 28($sp)
+	move $a1, $ra                 # on_disp(de, 부른 자리)
 	jal on_disp
 	sw $a3, 32($sp)
 	lw $a0, 20($sp)
@@ -133,6 +135,7 @@ tr_pad:
 	sw $a0, 20($sp)
 	sw $a1, 24($sp)
 	sw $a2, 28($sp)
+	move $a0, $ra                 # on_pad(부른 자리)
 	jal on_pad
 	sw $a3, 32($sp)
 	lw $a0, 20($sp)

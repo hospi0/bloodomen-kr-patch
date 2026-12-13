@@ -8,7 +8,7 @@
   ③ PILLFIN.STR → 디스크 끝(디렉터리 고침), 그 뒤 모듈. PVD 볼륨 크기 늘림"""
 import os, sys, struct, hashlib
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE); sys.path.insert(0, HERE)
-import cdecc, subpack, build_mod, gfx_kr
+import cdecc, subpack, build_mod, gfx_kr, end_kr
 import keystone
 
 SRC = r'C:\claude\roms\ps\Blood Omen - Legacy of Kain (USA)\Blood Omen - Legacy of Kain (USA).bin'
@@ -17,7 +17,7 @@ NAME = 'Blood Omen - Legacy of Kain (USA)'
 SEC = 2352
 EXE_LBA, EXE_SIZE = 24, 626688
 PILL_LBA = 178560
-STUB, STUB_END = 0x80095694, 0x80095890          # FntLoad 팔레트 자료(0x80095890~) 앞까지
+STUB, STUB_END = 0x80095694, 0x80095700          # 그 뒤 0x80095700~0x8009588F = 끝 화면 폭표(tools/end_kr.py)
 MOD_BASE = build_mod.BASE
 MAGIC = 0x4255534B
 DRAWOTAG = 0x8007F6D8      # libgpu DrawOTag(훅 안 함 — 모듈이 직접 부름)
@@ -171,6 +171,8 @@ def main(tsvs, write=True):
     # PILL.BIG 다시 배치
     pill = b''.join(src[(PILL_LBA + i) * SEC + 24:(PILL_LBA + i) * SEC + 2072] for i in range(PILL_SIZE // 2048))
     gfx = gfx_kr.build_all()
+    end_cmap = end_kr.charset(); end_tims, end_w = end_kr.build_tims(end_cmap)   # 끝 화면 글꼴 TIM(553·554)
+    assert not set(end_tims) & set(gfx); gfx.update(end_tims)
     pill2, where = relayout_pill(pill, chunks, gfx)
     pn = len(pill2) // 2048; assert pn <= (PILLFIN_LBA - PILL_LBA) + PILLFIN_SIZE // 2048, 'PILL 넘침'
     index = [(subpack.key_of(nm), off // 2048, len(chunks[nm]) // 2048) for nm, off in where.items()]
@@ -182,6 +184,7 @@ def main(tsvs, write=True):
     # 실행 파일
     exe = b''.join(src[(EXE_LBA + i) * SEC + 24:(EXE_LBA + i) * SEC + 2072] for i in range(EXE_SIZE // 2048))
     exe2 = patch_exe(exe, blob, sym)
+    exe2 = end_kr.patch_exe(exe2, end_cmap, end_w)                              # 끝 화면 문구·폭표
     for i in range(EXE_SIZE // 2048):
         if exe2[i * 2048:(i + 1) * 2048] != exe[i * 2048:(i + 1) * 2048]: write_sector(img, EXE_LBA + i, exe2[i * 2048:(i + 1) * 2048])
     # PILL 섹터 다시 만들기(서브헤더 08, 마지막 89 — 원본과 같은 규칙, 바뀌지 않은 앞부분은 원본과 바이트 같아야)

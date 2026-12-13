@@ -52,9 +52,16 @@ extern const u32 sub_count;
 void init(void);
 void on_voice(s32 id, s32 kind);
 void on_inv(s32 n);
-void on_vs(void);
-void on_pad(void);
-void on_disp(const short *de);
+void on_vs(u32 ra);
+void on_pad(u32 ra);
+void on_disp(const short *de, u32 ra);
+
+/* 필드 주 루프(0x80012fd0)에서 부른 자리 — 프레임이 3틱 넘게 밀려도(CD 탐색 멈칫) 필드다.
+ * 실기 12-13 여관 «오른쪽 대사 깜빡임»: 밀린 프레임의 패드 읽기·PutDispEnv 를 인벤토리로 잘못 보고
+ * 인벤토리 자리(가운데 x 220, y 86)에 그려 HUD(x 240~, 매 프레임 다시 안 그림)에 글자가 남았다. */
+#define RA_FIELD_VS 0x80013988u      /* 0x80013980 jal VSync */
+#define RA_FIELD_DISP 0x800139A8u    /* 0x800139A0 jal PutDispEnv */
+#define RA_FIELD_PAD 0x800265CCu     /* 0x800265C4 jal 패드 읽기(0x800265BC 안) */
 extern void tr_voice(void), tr_inv(void), tr_vs(void), tr_ot(void), tr_env(void), tr_disp(void), tr_pad(void), orig_ot(void);
 
 __attribute__((section(".head"), used)) const u32 head[2] = { 0x4255534B, (u32)init };
@@ -335,13 +342,13 @@ static s32 fld_zero(void)                         /* 필드: SCR 앞 3880 u16(VR
     return 1;
 }
 
-void on_vs(void)
+void on_vs(u32 ra)
 {
     const u16 *q;
     s32 n;
     u32 e1;
     RECT tr = {TEX_X, TEX_Y, 40, 97};
-    if ((s32)(VCOUNT - lastot) > 3) return;        /* DrawOTag 루프가 아님(인벤토리 «음성 끝 기다리기» VSync 등) — 인벤토리 기록은 그대로 */
+    if (ra != RA_FIELD_VS && (s32)(VCOUNT - lastot) > 3) return;        /* DrawOTag 루프가 아님(인벤토리 «음성 끝 기다리기» VSync 등) — 인벤토리 기록은 그대로 */
     inv_has = 0; hasb[0] = hasb[1] = 0;            /* 게임 화면: 인벤토리 기록은 버림(매 프레임 다시 그림) */
     if (scr_ok) scr_clear();
     q = cur_q();
@@ -439,17 +446,19 @@ static s32 inv_mode(void)
 }
 
 /* 넘기는 화면: PutDispEnv 입구 — de = 막 보여 줄 DISPENV(disp.x, disp.y) */
-void on_disp(const short *de)
+void on_disp(const short *de, u32 ra)
 {
     disp_tick = VCOUNT;
+    if (ra == RA_FIELD_DISP) return;                          /* 필드 주 루프 */
     if (!inv_mode() || !de || de[1] != 0 || (de[0] != 0 && de[0] != 320)) return;
     inv_draw(de[0] ? 2 : 1);
 }
 
 /* 정지 화면: 패드 읽기 입구(그 회 그리기 끝난 뒤) — 두 버퍼 모두. 넘기는 화면이면 on_disp 가 함 */
-void on_pad(void)
+void on_pad(u32 ra)
 {
     const short *d = (const short *)disp_ptr;
+    if (ra == RA_FIELD_PAD) return;                           /* 필드 주 루프 */
     if (!inv_mode() || !d || VCOUNT == inv_tick) return;
     inv_tick = VCOUNT;
     if ((s32)(VCOUNT - disp_tick) <= 3) return;

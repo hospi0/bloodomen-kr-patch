@@ -130,11 +130,11 @@ class Sim:
         v = self.vram[0:240, x0:x0 + 320].astype(np.uint32)
         Image.fromarray(np.stack([(v & 31) << 3, ((v >> 5) & 31) << 3, ((v >> 10) & 31) << 3], -1).astype(np.uint8)).resize((960, 720), Image.NEAREST).save(path)
 
-    def enter(self, site, regs=None):
+    def enter(self, site, regs=None, ra=0x80013984):
         """게임 함수 입구 site 부터 원래 셋째 명령(HOOK_SITES)까지 실행 — 레지스터 보존 검사"""
         vals = dict(a0=0, a1=0, a2=0x2222, a3=0x3333); vals.update(regs or {})
         for k, v in vals.items(): self.u.reg_write(R(k), v & 0xFFFFFFFF)
-        self.u.reg_write(UC_MIPS_REG_RA, 0x80013984); self.u.reg_write(UC_MIPS_REG_SP, 0x801FFE00)
+        self.u.reg_write(UC_MIPS_REG_RA, ra); self.u.reg_write(UC_MIPS_REG_SP, 0x801FFE00)
         keep = ('s0', 's1', 's2', 's7', 'fp', 'gp')
         for k in keep: self.u.reg_write(R(k), 0x11110000 + R(k))
         self.stop_at = HOOK_SITES[site]; self.u.emu_start(site, 0, count=3_000_000)
@@ -142,7 +142,7 @@ class Sim:
         for k, v in vals.items():
             if site == 0x80054054 and k == 'a1': continue
             assert self.r(R(k)) == v & 0xFFFFFFFF, ('레지스터', k, hex(site))
-        assert self.r(UC_MIPS_REG_RA) == 0x80013984
+        assert self.r(UC_MIPS_REG_RA) == ra
         for k in keep: assert self.r(R(k)) == 0x11110000 + R(k), ('s 레지스터', k)
         # 옮긴 명령의 효과(스택)
         if site == 0x8005AC3C: assert self.r(UC_MIPS_REG_SP) == 0x801FFE00 - 0x80 and self.r32(0x801FFE00 - 0x80 + 0x60) == 0x11110000 + R('s0')
@@ -261,6 +261,12 @@ def edge(state='slot1_field'):
     n = len(s.reads); s.tick(); s.game_ot(); s.vs(0); s.tick(); s.game_ot(); s.vs(0); assert len(s.reads) == n, '펌프 차례에 끼어듦'
     s.w32(0x800A7E1C, 3); s.tick(); s.game_ot(); s.vs(0); assert len(s.reads) == n + 1
     s.tick(); s.game_ot(); s.vs(0); assert not any(c >> 24 == 0x80 for c in s.cmds), '게임 화면에서 VRAM 복사'
+    # 필드 멈칫(프레임 3틱 넘게 밀림): 주 루프 VSync 는 그림, 주 루프 PutDispEnv·패드 읽기는 인벤토리로 안 봄(실기 12-13 HUD 깜빡임)
+    for k in range(3): s.tick(); s.game_ot(); s.vs(0)
+    s.tick(6); nd = len(s.draws); s.enter(0x8007EAF4, {'a0': 0}, ra=0x80013988); assert len(s.draws) == nd + 1, '밀린 필드 프레임 안 그림'
+    s.tick(); nd = len(s.draws); s.w32(DISPENV, 0); s.enter(0x8007F924, {'a0': DISPENV}, ra=0x800139A8)
+    s.enter(0x8001ABE4, ra=0x800265CC); assert len(s.draws) == nd, '밀린 필드 프레임을 인벤토리로 봄'
+    nd = len(s.draws); s.tick(); s.enter(0x8001ABE4); assert len(s.draws) > nd, '인벤토리 패드 읽기에서 안 그림(대조군)'
     print('경계 검사 전부 OK')
 
 
