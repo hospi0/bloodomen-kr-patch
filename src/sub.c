@@ -1,0 +1,433 @@
+/* 블러드 오멘(PS1 USA) 음성 자막 모듈 — 0x801F6C00 에 부팅 때 한 번 적재(실행 파일 상주부 T_BOOT: PILL 초기화 뒤 읽고 init() 부름).
+ * init(): 훅 자리마다 원본 두 낱말을 확인하고 `j tr_*; nop` 을 심은 뒤 FlushCache(A0:44). 트램펄린은 src/tramp.S.
+ *   0x8005AC3C 음성 재생 → on_voice(id, kind)   kind 1 = AV####.FAG, 2 = DES##.FAG (0 = SONG 무시)
+ *   0x80054054 INV 이름 음성 → on_inv(n)
+ *   0x8007EAF4 VSync(a0 ≥ 0) → on_vs()           게임 화면: 프레임 끝·화면 넘김 직전에 마지막 PutDrawEnv 버퍼 위에
+ *   0x8001ABE4 패드 읽기 → on_pad()               인벤토리(DrawOTag 안 쓰는 화면): 루프 맨 위(그 회 그리기 끝난 뒤)
+ *   0x8007F6D8 DrawOTag → lastot 시각 기록(게임 화면 판정) · 0x8007F74C PutDrawEnv → env_ptr · 0x8007F924 PutDispEnv → disp_ptr
+ * 자막 덩이 = PILL.BIG 안 그 음성 파일 바로 뒤(tools/build.py relayout_pill) — 게임 CD 대기열(0x80059638, 칸 1개)로 비동기 요청:
+ *   음성 펌프가 첫 조각을 받은 뒤·칸이 빌 때, 프레임마다 0x80059410 로 진행, 칸 빼앗김·4초 넘음이면 다시(최대 6번). 머리 'KSC1'+키 확인.
+ * 그림 = 4bpp 줄 조각(160×16, 3줄) 을 VRAM (896,0)~(935,95) 에 LoadImage(게임 화면에선 디버그 글꼴 칸 — 평소 안 쓰임), 팔레트 (896,96).
+ *   인벤토리는 그 자리를 빌렸다 돌려줌(on_pad 설명).
+ * 빌드: tools/build_mod.py (zig clang -mcpu=mips1 → ld.lld → 평판 바이너리).
+ */
+typedef unsigned int u32;
+typedef unsigned short u16;
+typedef unsigned char u8;
+typedef int s32;
+
+#define REG(a) (*(volatile s32 *)(a))
+#define VCOUNT REG(0x80095384)
+#define V_ID REG(0x800A7EB4)
+#define V_KIND REG(0x800A7D64)
+#define V_STOP REG(0x800A7E3C)
+#define V_PEND REG(0x800A7E30)       /* 1 = 소리 켜기 대기(버퍼 채우는 중) → 0x8005B76C SpuSetKey ON 뒤 0 */
+#define Q_CUR REG(0x800A7C68)
+#define Q_SLOT(i, o) REG(0x800B57B8 + (i) * 28 + (o))   /* 게임 CD 대기열 칸: +4 버퍼, +0xC 상태(0 = 빔/끝) */
+#define PUMP_ST REG(0x800A7E1C)        /* 음성 펌프 상태: 0 요청할 차례, 1 기다림, 2~6 받은 뒤 */
+#define V_STREAM REG(0x800A7E28)
+#define V_MORE REG(0x800A7E24)
+#define GPUSTAT (*(volatile u32 *)0x1F801814)
+
+typedef struct { short x, y, w, h; } RECT;
+
+#define q_poll ((void (*)(void))0x80059410)
+#define q_req ((s32 (*)(s32, void *, s32, s32))0x80059638)
+#define load_image ((void (*)(RECT *, void *))0x8007F39C)
+#define store_image ((void (*)(RECT *, void *))0x8007F400)
+#define draw_sync ((s32 (*)(s32))0x8007F174)
+#define flush_cache ((void (*)(void))0x80083264)
+
+#define TEX_X 896
+#define TEX_Y 0
+#define CLUT_ID (((u32)(TEX_Y + 96) << 6) | ((u32)TEX_X >> 4))
+#define STRIDE 80                 /* 4bpp 160 화소 = 80 B */
+#define MAXL 3
+#define CHUNK_MAX (3 * 2048)
+
+typedef struct { u16 key, sec; u8 nsec, pad; u16 pad2; } IDX;
+extern const IDX sub_index[];
+extern const u32 sub_count;
+
+void init(void);
+void on_voice(s32 id, s32 kind);
+void on_inv(s32 n);
+void on_vs(void);
+void on_pad(void);
+void on_disp(const short *de);
+extern void tr_voice(void), tr_inv(void), tr_vs(void), tr_ot(void), tr_env(void), tr_disp(void), tr_pad(void), orig_ot(void);
+
+__attribute__((section(".head"), used)) const u32 head[2] = { 0x4255534B, (u32)init };
+
+s32 lastot, env_ptr, disp_ptr;      /* 트램펄린이 씀 */
+
+static u8 chunk[CHUNK_MAX] __attribute__((aligned(4)));
+static u8 pix[MAXL * 2 * 16 * STRIDE] __attribute__((aligned(4)));
+static u16 clut[16];
+static u32 pk_a[6], pk_s[MAXL * 2][5], pk_z[5];
+static s32 active, cur_kind, cur_id, t_start, cur_page, cur_lines, cur_cx, cur_maxw;
+static s32 inv_has, inv_x, inv_y, inv_w, inv_h, inv_tick, inv_page, scr_ok, hasb[2], disp_tick;
+
+#define CH (chunk + 8)                 /* 덩이 머리 8 B: u32 'KSC1', u16 키, u16 0 */
+enum { L_NONE, L_WANT, L_LOADING, L_READY };
+static s32 ld_state, ld_off, ld_nsec, ld_key, ld_slot, ld_t, ld_try;
+
+/* ---------- 훅 심기 ---------- */
+static const u32 hooks[][4] = {        /* 주소, 원본 낱말 2개, 트램펄린 */
+    {0x8005AC3C, 0x27BDFF80, 0xAFB00060, (u32)tr_voice},
+    {0x80054054, 0x00802821, 0x3C0251EB, (u32)tr_inv},
+    {0x8007EAF4, 0x3C028009, 0x8C42538C, (u32)tr_vs},
+    {0x8007F6D8, 0x3C028009, 0x904253E6, (u32)tr_ot},
+    {0x8007F74C, 0x27BDFFE0, 0xAFB20018, (u32)tr_env},
+    {0x8007F924, 0x27BDFFD8, 0xAFB00010, (u32)tr_disp},
+    {0x8001ABE4, 0x3C02800A, 0x8C427BF4, (u32)tr_pad},
+};
+
+void init(void)
+{
+    u32 i;
+    for (i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
+        volatile u32 *p = (volatile u32 *)hooks[i][0];
+        u32 j = 0x08000000u | ((hooks[i][3] >> 2) & 0x03FFFFFFu);
+        if (p[0] == hooks[i][1] && p[1] == hooks[i][2]) { p[0] = j; p[1] = 0; }   /* 원본일 때만(두 번 불려도 안전) */
+    }
+    flush_cache();
+}
+
+/* ---------- 글자 그리기 ---------- */
+static const u8 *glyph_base(void) { return CH + 4; }
+
+static void put(s32 line, s32 x, s32 y, s32 v, s32 only_empty)
+{
+    s32 half, col, row;
+    u8 *p;
+    if (x < 0 || x >= 320 || y < 0 || y >= 16) return;
+    half = x >= 160;
+    col = x - half * 160;
+    row = (line * 2 + half) * 16 + y;
+    p = pix + row * STRIDE + (col >> 1);
+    if (col & 1) {
+        if (only_empty && (*p >> 4)) return;
+        *p = (u8)((*p & 0x0F) | (v << 4));
+    } else {
+        if (only_empty && (*p & 0x0F)) return;
+        *p = (u8)((*p & 0xF0) | v);
+    }
+}
+
+static void stamp(s32 line, s32 x0, const u16 *g, s32 v, s32 dx, s32 dy, s32 only_empty)
+{
+    s32 y, x;
+    for (y = 0; y < 16; y++) {
+        u32 r = g[y];
+        if (!r) continue;
+        for (x = 0; x < 16; x++)
+            if (r & (0x8000u >> x)) put(line, x0 + x + dx, y + dy, v, only_empty);
+    }
+}
+
+/* 쪽 구조: u16 t0, t1, nlines; 줄마다 u16 폭, n; 글자마다 u16 g, s16 줄 안 x */
+static const u16 *page_ptr(s32 p)
+{
+    const u16 *h = (const u16 *)CH;
+    const u16 *q = (const u16 *)(CH + 4 + h[1] * 32);
+    s32 i, l;
+    for (i = 0; i < p; i++) {
+        s32 nl = q[2];
+        q += 3;
+        for (l = 0; l < nl; l++) q += 2 + q[1] * 2;
+    }
+    return q;
+}
+
+static void compose(const u16 *q, s32 cx)
+{
+    s32 i, l, nl = q[2];
+    const u16 *gl = (const u16 *)glyph_base();
+    u32 *w = (u32 *)pix;
+    for (i = 0; i < (s32)(sizeof(pix) / 4); i++) w[i] = 0;
+    q += 3;
+    if (nl > MAXL) nl = MAXL;
+    cur_lines = nl; cur_maxw = 0;
+    for (l = 0; l < nl; l++) {
+        s32 n = q[1], k, x0 = cx - (q[0] >> 1);
+        const u16 *c = q + 2;
+        if (q[0] > cur_maxw) cur_maxw = q[0];
+        for (k = 0; k < n; k++) {               /* 테두리 먼저(빈 칸만) */
+            const u16 *g = gl + c[k * 2] * 16;
+            s32 x = x0 + (short)c[k * 2 + 1], dx, dy;
+            for (dy = -1; dy <= 1; dy++)
+                for (dx = -1; dx <= 1; dx++)
+                    if (dx || dy) stamp(l, x, g, 1, dx, dy, 1);
+        }
+        for (k = 0; k < n; k++)                 /* 몸통 */
+            stamp(l, x0 + (short)c[k * 2 + 1], gl + c[k * 2] * 16, 2, 0, 0, 0);
+        q += 2 + n * 2;
+    }
+}
+
+/* ---------- 덩이 받기 ---------- */
+static void start(s32 key, s32 kind, s32 id)
+{
+    s32 lo = 0, hi = (s32)sub_count - 1;
+    active = 0; ld_state = L_NONE;
+    while (lo <= hi) {
+        s32 m = (lo + hi) >> 1;
+        if (sub_index[m].key == key) {
+            const IDX *e = &sub_index[m];
+            if (e->nsec > CHUNK_MAX / 2048) return;
+            ld_off = e->sec * 2048; ld_nsec = e->nsec; ld_key = key; ld_try = 0; ld_state = L_WANT;
+            clut[0] = 0x0000; clut[1] = 0x8421; clut[2] = 0x7FFF; clut[3] = 0x6318;
+            cur_kind = kind; cur_id = id; t_start = VCOUNT; cur_page = -1; cur_cx = -1; active = 1;
+            return;
+        }
+        if (sub_index[m].key < key) lo = m + 1; else hi = m - 1;
+    }
+}
+
+static void loader(void)
+{
+    s32 i = Q_CUR;
+    if (ld_state == L_WANT) {
+        if (Q_SLOT(i, 0xC) != 0) return;                                        /* 칸 사용 중 */
+        if (V_STREAM && V_MORE && (PUMP_ST == 0 || PUMP_ST == 1)) return;        /* 펌프가 요청할 차례·기다리는 중 */
+        if (++ld_try > 6) { ld_state = L_NONE; active = 0; return; }
+        ((u32 *)chunk)[0] = 0;
+        ld_slot = q_req(ld_off, chunk, ld_nsec, 0);
+        ld_t = VCOUNT; ld_state = L_LOADING;
+        return;
+    }
+    if (ld_state == L_LOADING) {
+        if (Q_SLOT(ld_slot, 4) != (s32)chunk) { ld_state = L_WANT; return; }    /* 다른 요청이 칸을 가져감 → 다시 */
+        if (Q_SLOT(ld_slot, 0xC) != 0) {
+            q_poll();
+            if ((s32)(VCOUNT - ld_t) > 240) ld_state = L_WANT;                  /* 4초 넘음 → 다시 */
+            return;
+        }
+        if (((u32 *)chunk)[0] == 0x3143534B && ((u16 *)chunk)[2] == ld_key) ld_state = L_READY;
+        else ld_state = L_WANT;
+    }
+}
+
+void on_voice(s32 id, s32 kind)
+{
+    if (kind == 1 || kind == 2) start(kind * 1000 + id, kind, id);
+}
+
+void on_inv(s32 n)
+{
+    start(3000 + n, 3, n);
+}
+
+/* 지금 보일 쪽(없으면 0) — 끝났으면 active = 0 */
+static const u16 *cur_q(void)
+{
+    const u16 *h = (const u16 *)CH, *q;
+    s32 t, p, np;
+    if (!active) return 0;
+    if (cur_kind != 3 && (V_KIND != cur_kind || V_ID != cur_id || V_STOP)) {
+        if ((s32)(VCOUNT - t_start) > 30) { active = 0; return 0; }   /* 원래 함수가 값 넣기 전 30틱은 봐줌 */
+    }
+    if (cur_kind != 3 && V_PEND) { t_start = VCOUNT; loader(); return 0; }   /* 실제 소리 시작 전: 시계 멈춤 */
+    if (ld_state != L_READY) { loader(); if (ld_state != L_READY) return 0; }
+    t = VCOUNT - t_start;
+    np = h[0];
+    for (p = 0; p < np; p++) {
+        q = page_ptr(p);
+        if (t >= q[0] && t < q[1]) break;
+    }
+    if (p >= np) {
+        q = page_ptr(np - 1);
+        if (t >= q[1]) active = 0;
+        return 0;
+    }
+    if (p != cur_page) { cur_page = p; cur_cx = -1; }
+    return q;
+}
+
+static void prepare(const u16 *q, s32 cx)
+{
+    if (cx != cur_cx) {
+        RECT r = {TEX_X, TEX_Y, STRIDE / 2, MAXL * 2 * 16};
+        RECT c = {TEX_X, TEX_Y + 96, 16, 1};
+        compose(q, cx);
+        cur_cx = cx;
+        load_image(&r, pix);
+        load_image(&c, clut);
+    }
+}
+
+/* 노드: pk_a(머리 E 명령들) → pk_s × (줄×2) → pk_z(되돌림) */
+static void link(s32 na, s32 nsprt, s32 nz)
+{
+    s32 k;
+    pk_a[0] = ((u32)na << 24) | ((u32)(nsprt ? pk_s[0] : pk_z) & 0xFFFFFF);
+    for (k = 0; k < nsprt; k++)
+        pk_s[k][0] = (4u << 24) | ((u32)(k + 1 < nsprt ? pk_s[k + 1] : pk_z) & 0xFFFFFF);
+    pk_z[0] = ((u32)nz << 24) | 0xFFFFFF;
+}
+
+static s32 sprts(s32 y0)
+{
+    s32 l, h, k = 0;
+    for (l = 0; l < cur_lines; l++)
+        for (h = 0; h < 2; h++, k++) {
+            pk_s[k][1] = 0x65000000u;
+            pk_s[k][2] = ((u32)(y0 + l * 16) << 16) | (u32)(h * 160);
+            pk_s[k][3] = (CLUT_ID << 16) | ((u32)((l * 2 + h) * 16) << 8);
+            pk_s[k][4] = (16u << 16) | 160u;
+        }
+    return k;
+}
+
+static u32 tex_e1(u32 dfe) { return 0xE1000000u | dfe | (TEX_X >> 6) | ((TEX_Y >> 8) << 4); }
+
+static s32 env_ok(void)       /* 그리기 대상이 화면 버퍼(폭 ≥ 256, 높이 ≥ 200, y < 512)일 때만 */
+{
+    const short *env = (const short *)env_ptr;
+    if (!env) return 0;
+    return env[2] >= 256 && env[3] >= 200 && env[1] >= 0 && env[1] < 512;
+}
+
+static u32 env_e1(void)
+{
+    const u8 *env = (const u8 *)env_ptr;
+    return 0xE1000000u | (*(const u16 *)(env + 0x14) & 0x9FF) | (env[0x16] ? 0x200 : 0) | (env[0x17] ? 0x400 : 0);
+}
+
+/* ---------- 인벤토리용 빌린 RAM ----------
+ * 0x8019FF00~(레벨 버퍼 꼬리, 스테이트 35장 전부 0) — 쓰기 전 0 인지 확인, 다 쓰면 0 으로. 0 이 아니면 인벤토리 자막 안 그림.
+ * [0, 3880) VRAM (896,0) 40×97 원래 내용, 버퍼 A·B 글자 자리 배경 각 194×50 */
+#define SCR ((u16 *)0x8019FF00)
+#define SCR_BG(b) (SCR + 4096 + (b) * 9904)
+#define SCR_N (4096 + 2 * 9904)                /* u16 수 = 47,808 B ≤ 0 구간 52 KB */
+
+static s32 scr_zero(void)
+{
+    const u32 *p = (const u32 *)SCR;
+    s32 i;
+    for (i = 0; i < SCR_N / 2; i++) if (p[i]) return 0;
+    return 1;
+}
+
+static void scr_clear(void)
+{
+    u32 *p = (u32 *)SCR;
+    s32 i;
+    for (i = 0; i < SCR_N / 2; i++) p[i] = 0;
+    scr_ok = 0;
+}
+
+/* 게임 화면: VSync 입구(DrawOTag 루프가 돌 때만) */
+void on_vs(void)
+{
+    const u16 *q;
+    s32 n;
+    u32 e1;
+    if ((s32)(VCOUNT - lastot) > 3) return;        /* DrawOTag 루프가 아님(인벤토리 «음성 끝 기다리기» VSync 등) — 인벤토리 기록은 그대로 */
+    inv_has = 0; hasb[0] = hasb[1] = 0;            /* 게임 화면: 인벤토리 기록은 버림(매 프레임 다시 그림) */
+    if (scr_ok) scr_clear();
+    q = cur_q();
+    if (!q || !env_ok()) return;
+    prepare(q, 120);                               /* 놀이 화면 0~239 가운데(HUD 패널 x 240~) */
+    e1 = env_e1();
+    pk_a[1] = tex_e1(e1 & 0x400); pk_a[2] = 0x01000000u;
+    n = sprts(232 - cur_lines * 16);
+    pk_z[1] = e1;
+    link(2, n, 1);
+    ((void (*)(void *))orig_ot)(pk_a);
+}
+
+/* 인벤토리(DrawOTag 안 쓰는 화면).
+ * 화면마다 VRAM 을 제각각 쓰고(아이템 그림 832~943·주문 메뉴 패널 백업 832~1023/256~440 — 실기 4·5차),
+ * 정지 화면은 프레임마다 다시 안 그리고 버퍼끼리 MoveImage 로 맞춤(실기 4차), 아이템 화면은 뒷버퍼를 다시 그려 PutDispEnv 로 넘김(실기 6·7차 반짝임).
+ * → 선택을 바꿔도 안 바뀌는 석상 아랫부분(x 124~316, 아래 끝 y 134)에 그림.
+ *   넘기는 화면: PutDispEnv 입구(그 프레임 그리기 끝난 버퍼)에 그 버퍼에만. 정지 화면: 패드 읽기 입구에서 두 버퍼 모두.
+ *   VRAM (896,0) 은 그릴 때마다 원래 내용을 RAM 에 떠 두고(StoreImage) 우리 그림 → 그린 뒤 원래 내용 다시 올림.
+ *   글자 자리 배경은 버퍼마다 RAM 에(그 버퍼에 그 쪽을 처음 그릴 때 뜨고, 쪽 바뀜·끝에 되돌림). */
+static void inv_restore(void)
+{
+    s32 b;
+    RECT br;
+    for (b = 0; b < 2; b++) if (hasb[b]) {
+        br.x = b * 320 + inv_x; br.y = inv_y; br.w = inv_w; br.h = inv_h;
+        load_image(&br, SCR_BG(b)); draw_sync(0); hasb[b] = 0;
+    }
+    inv_has = 0;
+}
+
+/* mask: 그릴 버퍼(1 = A(0,0), 2 = B(320,0)) */
+static void inv_draw(s32 mask)
+{
+    const short *env = (const short *)env_ptr;
+    const u16 *q;
+    s32 n, b;
+    u32 st;
+    RECT tr = {TEX_X, TEX_Y, 40, 97}, br;
+    if (!env) return;
+    q = cur_q();
+    if (!q && !inv_has) { if (scr_ok) scr_clear(); return; }
+    if (!scr_ok) { if (!scr_zero()) return; scr_ok = 1; }
+    draw_sync(0);
+    if (inv_has && (!q || cur_page != inv_page)) inv_restore();   /* 지난 쪽 글자 자리 배경 되돌림 */
+    if (!q) { scr_clear(); return; }
+    cur_cx = -1;                                               /* 매번 다시 올림(빌린 자리) */
+    store_image(&tr, SCR); draw_sync(0);                       /* 빌릴 VRAM 원래 내용 */
+    prepare(q, 220);
+    if (!inv_has) {
+        inv_x = 220 - (cur_maxw >> 1) - 3; inv_w = cur_maxw + 6;
+        if (inv_x < 124) inv_x = 124;
+        if (inv_x + inv_w > 316) inv_w = 316 - inv_x;
+        if (inv_w > 194) inv_w = 194;
+        inv_y = 134 - cur_lines * 16 - 1; inv_h = cur_lines * 16 + 2;
+        inv_has = 1; inv_page = cur_page;
+    }
+    for (b = 0; b < 2; b++) if ((mask >> b & 1) && !hasb[b]) {   /* 그 버퍼에 처음: 배경 떠 두기 */
+        br.x = b * 320 + inv_x; br.y = inv_y; br.w = inv_w; br.h = inv_h;
+        store_image(&br, SCR_BG(b)); draw_sync(0); hasb[b] = 1;
+    }
+    draw_sync(0);
+    st = GPUSTAT;
+    for (b = 0; b < 2; b++) if (mask >> b & 1) {
+        u32 x = (u32)b * 320;
+        pk_a[1] = 0xE3000000u | x;
+        pk_a[2] = 0xE4000000u | (239u << 10) | (x + 319);
+        pk_a[3] = 0xE5000000u | (x & 0x7FF);
+        pk_a[4] = tex_e1(st & 0x400); pk_a[5] = 0x01000000u;
+        n = sprts(134 - cur_lines * 16);
+        pk_z[1] = 0xE1000000u | (st & 0x7FF) | (((st >> 15) & 1) << 11);   /* GPU 상태 그대로 되돌림 */
+        pk_z[2] = 0xE3000000u | ((u32)env[1] << 10) | (u32)env[0];
+        pk_z[3] = 0xE4000000u | ((u32)(env[1] + env[3] - 1) << 10) | (u32)(env[0] + env[2] - 1);
+        pk_z[4] = 0xE5000000u | (((u32)env[5] & 0x7FF) << 11) | ((u32)env[4] & 0x7FF);
+        link(5, n, 4);
+        ((void (*)(void *))orig_ot)(pk_a);
+        draw_sync(0);
+    }
+    load_image(&tr, SCR);                                      /* 빌린 VRAM 돌려줌 */
+    draw_sync(0);
+}
+
+static s32 inv_mode(void)
+{
+    if ((s32)(VCOUNT - lastot) <= 3) { if (inv_has) { hasb[0] = hasb[1] = 0; inv_has = 0; } if (scr_ok) scr_clear(); return 0; }   /* 게임 화면 */
+    return 1;
+}
+
+/* 넘기는 화면: PutDispEnv 입구 — de = 막 보여 줄 DISPENV(disp.x, disp.y) */
+void on_disp(const short *de)
+{
+    disp_tick = VCOUNT;
+    if (!inv_mode() || !de || de[1] != 0 || (de[0] != 0 && de[0] != 320)) return;
+    inv_draw(de[0] ? 2 : 1);
+}
+
+/* 정지 화면: 패드 읽기 입구(그 회 그리기 끝난 뒤) — 두 버퍼 모두. 넘기는 화면이면 on_disp 가 함 */
+void on_pad(void)
+{
+    const short *d = (const short *)disp_ptr;
+    if (!inv_mode() || !d || VCOUNT == inv_tick) return;
+    inv_tick = VCOUNT;
+    if ((s32)(VCOUNT - disp_tick) <= 3) return;
+    if ((d[0] != 0 && d[0] != 320) || d[1] != 0) return;     /* 화면 버퍼 두 장 (0,0)·(320,0) 일 때만 */
+    inv_draw(3);
+}
