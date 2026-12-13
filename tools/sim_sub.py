@@ -212,8 +212,10 @@ def main(state, name, where=''):
         else:
             s.game_ot(); s.vs(0); assert len(s.draws) == nd + 1, '게임 화면 VSync 에서 안 그림'
             nd2 = len(s.draws); s.pad(); assert len(s.draws) == nd2, '게임 화면에서 패드 쪽이 그림'
-        if inv: assert (s.vram[0:97, 896:936] == s.vram0[0:97, 896:936]).all(), '빌린 VRAM 안 돌려줌'
-        else: assert len(s.loads) == nload + 2 and s.loads[-2] == (896, 0, 40, 96) and s.loads[-1] == (896, 96, 16, 1), s.loads[nload:]
+        assert (s.vram[0:97, 896:936] == s.vram0[0:97, 896:936]).all(), '빌린 VRAM 안 돌려줌'      # 필드도 빌렸다 돌려줌(12-13 HUD 찌꺼기)
+        if not inv:
+            assert s.loads[nload:][-3:] == [(896, 0, 40, 96), (896, 96, 16, 1), (896, 0, 40, 97)], s.loads[nload:]
+            assert not any(s.u.mem_read(P(0x8019FF00), 7760)), '필드 빌린 RAM 안 비움'
         s.shot(0, os.path.join(ROOT, 'work', 'preview', 'sim_%s_%d.png' % (name, pi)))
         diff = np.argwhere(s.vram[0:240, 0:320] != s.vram0[0:240, 0:320])
         cx = 220 if inv else 120; mid = (diff[:, 1].min() + diff[:, 1].max()) / 2
@@ -222,7 +224,7 @@ def main(state, name, where=''):
             assert diff[:, 0].min() >= 84 and diff[:, 0].max() <= 134 and diff[:, 1].min() >= 124 and diff[:, 1].max() <= 316, ('석상 아래 밖', diff.min(0), diff.max(0))
             assert (s.vram[0:240, 320:640] != s.vram0[0:240, 320:640]).any(), '버퍼 B 에 안 그림'
         else: assert diff[:, 0].max() < 236
-        nl = len(s.loads); s.tick(); (s.pad() if inv else (s.game_ot(), s.vs(0))); assert inv or len(s.loads) == nl, '같은 쪽 다시 올림'
+        nl = len(s.loads); s.tick(); (s.pad() if inv else (s.game_ot(), s.vs(0))); assert inv or len(s.loads) == nl + 3, '필드: 프레임마다 올리고 돌려줘야 함'
     s.w32(0x80095384, t0 + int(times[-1][1] * 60) + 5); nd = len(s.draws)
     if inv:
         s.pad()

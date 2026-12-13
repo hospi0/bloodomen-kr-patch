@@ -245,6 +245,14 @@ static const u16 *cur_q(void)
     return q;
 }
 
+static void upload(void)                          /* 짠 조각 그대로 다시 올림(빌린 자리 — 매 프레임) */
+{
+    RECT r = {TEX_X, TEX_Y, STRIDE / 2, MAXL * 2 * 16};
+    RECT c = {TEX_X, TEX_Y + 96, 16, 1};
+    load_image(&r, pix);
+    load_image(&c, clut);
+}
+
 static void prepare(const u16 *q, s32 cx)
 {
     if (cx != cur_cx) {
@@ -319,23 +327,40 @@ static void scr_clear(void)
 }
 
 /* 게임 화면: VSync 입구(DrawOTag 루프가 돌 때만) */
+static s32 fld_zero(void)                         /* 필드: SCR 앞 3880 u16(VRAM 떠 둘 자리)만 */
+{
+    const u32 *p = (const u32 *)SCR;
+    s32 i;
+    for (i = 0; i < 1940; i++) if (p[i]) return 0;
+    return 1;
+}
+
 void on_vs(void)
 {
     const u16 *q;
     s32 n;
     u32 e1;
+    RECT tr = {TEX_X, TEX_Y, 40, 97};
     if ((s32)(VCOUNT - lastot) > 3) return;        /* DrawOTag 루프가 아님(인벤토리 «음성 끝 기다리기» VSync 등) — 인벤토리 기록은 그대로 */
     inv_has = 0; hasb[0] = hasb[1] = 0;            /* 게임 화면: 인벤토리 기록은 버림(매 프레임 다시 그림) */
     if (scr_ok) scr_clear();
     q = cur_q();
     if (!q || !env_ok()) return;
-    prepare(q, 120);                               /* 놀이 화면 0~239 가운데(HUD 패널 x 240~) */
+    if (!fld_zero()) return;                       /* 빌릴 RAM 이 0 이 아니면 안 그림(남의 자료) */
+    /* VRAM (896,0) 빌리기: 장면에 따라 HUD 빈칸 그림이 이 자리를 읽음(실기 12-13 여관 «오른쪽 찌꺼기 깜빡임»)
+       → 원래 내용 떠 두기 → 우리 조각 올려 그리기 → 그리기 끝나면 바로 되돌림 */
+    draw_sync(0);
+    store_image(&tr, SCR); draw_sync(0);
+    if (cur_cx == 120) upload(); else prepare(q, 120);   /* 놀이 화면 0~239 가운데(HUD 패널 x 240~) */
     e1 = env_e1();
     pk_a[1] = tex_e1(e1 & 0x400); pk_a[2] = 0x01000000u;
     n = sprts(232 - cur_lines * 16);
     pk_z[1] = e1;
     link(2, n, 1);
     ((void (*)(void *))orig_ot)(pk_a);
+    draw_sync(0);
+    load_image(&tr, SCR); draw_sync(0);            /* 빌린 VRAM 돌려줌 */
+    { u32 *p = (u32 *)SCR; s32 i; for (i = 0; i < 1940; i++) p[i] = 0; }
 }
 
 /* 인벤토리(DrawOTag 안 쓰는 화면).
