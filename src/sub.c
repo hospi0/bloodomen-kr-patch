@@ -62,6 +62,7 @@ void on_disp(const short *de, u32 ra);
 #define RA_FIELD_VS 0x80013988u      /* 0x80013980 jal VSync */
 #define RA_FIELD_DISP 0x800139A8u    /* 0x800139A0 jal PutDispEnv */
 #define RA_FIELD_PAD 0x800265CCu     /* 0x800265C4 jal 패드 읽기(0x800265BC 안) */
+#define RA_MAP_PAD 0x8003FB8Cu       /* 지도·전망 그림 화면(0x8003F9CC): 0x8003FB84 jal 패드 읽기 루프 — 프레임마다 작은 그림 + 넘김(0x8004250C/0x80042574) + 보이는 버퍼 전체를 그리는 버퍼로 복사(0x800424B0) (12-20 5·6번 스테이트) */
 #define RA_SIGN_PAD 0x800756E8u      /* 표지판 그림 화면(0x80075488): 그림틀 한 번 그리고 멈춘 채 음성 + 0x800756E0 jal 패드 읽기 루프(12-20 «Ziegsturhl» 스테이트) */
 extern void tr_voice(void), tr_inv(void), tr_vs(void), tr_ot(void), tr_env(void), tr_disp(void), tr_pad(void), orig_ot(void);
 
@@ -253,18 +254,6 @@ static const u16 *cur_q(void)
     return q;
 }
 
-static void prepare(const u16 *q, s32 cx)
-{
-    if (cx != cur_cx) {
-        RECT r = {TEX_X, TEX_Y, STRIDE / 2, MAXL * 2 * 16};
-        RECT c = {TEX_X, TEX_Y + 96, 16, 1};
-        compose(q, cx);
-        cur_cx = cx;
-        load_image(&r, pix);
-        load_image(&c, clut);
-    }
-}
-
 /* 노드: pk_a(머리 E 명령들) → pk_s × (줄×2) → pk_z(되돌림) */
 static void link(s32 na, s32 nsprt, s32 nz)
 {
@@ -275,18 +264,6 @@ static void link(s32 na, s32 nsprt, s32 nz)
     pk_z[0] = ((u32)nz << 24) | 0xFFFFFF;
 }
 
-static s32 sprts(s32 y0)
-{
-    s32 l, h, k = 0;
-    for (l = 0; l < cur_lines; l++)
-        for (h = 0; h < 2; h++, k++) {
-            pk_s[k][1] = 0x65000000u;
-            pk_s[k][2] = ((u32)(y0 + l * 16) << 16) | (u32)(h * 160);
-            pk_s[k][3] = (CLUT_ID << 16) | ((u32)((l * 2 + h) * 16) << 8);
-            pk_s[k][4] = (16u << 16) | 160u;
-        }
-    return k;
-}
 
 static u32 tex_e1(u32 dfe) { return 0xE1000000u | dfe | (TEX_X >> 6) | ((TEX_Y >> 8) << 4); }
 
@@ -303,28 +280,39 @@ static u32 env_e1(void)
     return 0xE1000000u | (*(const u16 *)(env + 0x14) & 0x9FF) | (env[0x16] ? 0x200 : 0) | (env[0x17] ? 0x400 : 0);
 }
 
-/* ---------- 인벤토리용 빌린 RAM ----------
- * 0x8019FF00~(레벨 버퍼 꼬리, 스테이트 35장 전부 0) — 쓰기 전 0 인지 확인, 다 쓰면 0 으로. 0 이 아니면 인벤토리 자막 안 그림.
- * [0, 3880) VRAM (896,0) 40×97 원래 내용, 버퍼 A·B 글자 자리 배경 각 194×50 */
-#define SCR ((u16 *)0x8019FF00)
-#define SCR_BG(b) (SCR + 4096 + (b) * 9904)
-#define SCR_N (4096 + 2 * 9904)                /* u16 수 = 47,808 B ≤ 0 구간 52 KB */
+/* ---------- 정지 화면(인벤토리·지도) 글자 자리 배경 떠 둘 RAM ----------
+ * 레벨 버퍼(0x801719FC 근처 ~ 0x801ACF34, 정적 참조 없는 큰 칸)는 앞에서부터 레벨 자료가 참 — 지역마다 끝이 다름
+ * (스테이트 44장: 가장 긴 지역 끝 0x801A31D4 → 맨 끝까지 40,288 B 빔). 12-20 전엔 0x8019FF00 고정 47 KB 를 빌려서 큰 지역에서 통째로 안 나왔음.
+ * → 맨 끝(SCR_TOP)에서 «실제 글자 자리 크기 × 장 수»만큼만 아래로 잡고, 쓰기 전 0 인지 확인·다 쓰면 0 으로. 0 이 아니면 그 쪽은 안 그림.
+ *   VRAM (896,0) 빌리기는 필드처럼 한 줄씩 fbak(모듈 안) — 게임 RAM 안 씀. */
+#define SCR_TOP 0x801ACF00u
+static u16 *scr_base;
+static s32 scr_n, scr_each;                    /* u16 수(전체·한 장) */
 
 static s32 scr_zero(void)
 {
-    const u32 *p = (const u32 *)SCR;
+    const u32 *p = (const u32 *)scr_base;
     s32 i;
-    for (i = 0; i < SCR_N / 2; i++) if (p[i]) return 0;
+    for (i = 0; i < scr_n / 2; i++) if (p[i]) return 0;
     return 1;
 }
 
 static void scr_clear(void)
 {
-    u32 *p = (u32 *)SCR;
+    u32 *p = (u32 *)scr_base;
     s32 i;
-    for (i = 0; i < SCR_N / 2; i++) p[i] = 0;
+    if (scr_base) for (i = 0; i < scr_n / 2; i++) p[i] = 0;
     scr_ok = 0;
 }
+
+static s32 scr_take(s32 each, s32 nb)          /* 글자 자리 한 장 each(u16) × nb 장 — 0 이면 잡음 */
+{
+    scr_each = (each + 1) & ~1; scr_n = scr_each * nb;
+    scr_base = (u16 *)((SCR_TOP - (u32)scr_n * 2) & ~3u);
+    if (!scr_zero()) { scr_base = 0; return 0; }
+    scr_ok = 1; return 1;
+}
+#define SCR_BG(b) (scr_base + (b) * scr_each)
 
 /* 게임 화면: VSync 입구(DrawOTag 루프가 돌 때만).
  * VRAM (896,0) 은 지역에 따라 게임 텍스처 자리(12-20 실기 «모르타니우스 뒤로 자막 없음» 스테이트: 3,880 화소 중 3,531 사용)
@@ -383,15 +371,18 @@ void on_vs(u32 ra)
  *   넘기는 화면: PutDispEnv 입구(그 프레임 그리기 끝난 버퍼)에 그 버퍼에만. 정지 화면: 패드 읽기 입구에서 두 버퍼 모두.
  *   VRAM (896,0) 은 그릴 때마다 원래 내용을 RAM 에 떠 두고(StoreImage) 우리 그림 → 그린 뒤 원래 내용 다시 올림.
  *   글자 자리 배경은 버퍼마다 RAM 에(그 버퍼에 그 쪽을 처음 그릴 때 뜨고, 쪽 바뀜·끝에 되돌림). */
+static s32 inv_cx = 220, inv_bot = 134, inv_xmin = 124, inv_xmax = 316, inv_one;   /* inv_one: 배경 한 장(두 버퍼 같음, 지도 화면) */
+
 static void inv_restore(void)
 {
     s32 b;
     RECT br;
     for (b = 0; b < 2; b++) if (hasb[b]) {
         br.x = b * 320 + inv_x; br.y = inv_y; br.w = inv_w; br.h = inv_h;
-        load_image(&br, SCR_BG(b)); draw_sync(0); hasb[b] = 0;
+        load_image(&br, SCR_BG(inv_one ? 0 : b)); draw_sync(0); hasb[b] = 0;
     }
     inv_has = 0;
+    if (scr_ok) scr_clear();
 }
 
 /* mask: 그릴 버퍼(1 = A(0,0), 2 = B(320,0)) */
@@ -399,50 +390,56 @@ static void inv_draw(s32 mask)
 {
     const short *env = (const short *)env_ptr;
     const u16 *q;
-    s32 n, b;
+    s32 b, l, y0;
     u32 st;
-    RECT tr = {TEX_X, TEX_Y, 40, 97}, br;
+    RECT cr = {TEX_X, TEX_Y + 96, 16, 1}, br;
     if (!env) return;
     q = cur_q();
     if (!q && !inv_has) { if (scr_ok) scr_clear(); return; }
-    if (!scr_ok) { if (!scr_zero()) return; scr_ok = 1; }
     draw_sync(0);
     if (inv_has && (!q || cur_page != inv_page)) inv_restore();   /* 지난 쪽 글자 자리 배경 되돌림 */
-    if (!q) { scr_clear(); return; }
-    cur_cx = -1;                                               /* 매번 다시 올림(빌린 자리) */
-    store_image(&tr, SCR); draw_sync(0);                       /* 빌릴 VRAM 원래 내용 */
-    prepare(q, 220);
+    if (!q) return;
+    if (cur_cx != inv_cx) { compose(q, inv_cx); cur_cx = inv_cx; }
     if (!inv_has) {
-        inv_x = 220 - (cur_maxw >> 1) - 3; inv_w = cur_maxw + 6;
-        if (inv_x < 124) inv_x = 124;
-        if (inv_x + inv_w > 316) inv_w = 316 - inv_x;
-        if (inv_w > 194) inv_w = 194;
-        inv_y = 134 - cur_lines * 16 - 1; inv_h = cur_lines * 16 + 2;
+        inv_x = inv_cx - (cur_maxw >> 1) - 3; inv_w = cur_maxw + 6;
+        if (inv_x < inv_xmin) inv_x = inv_xmin;
+        if (inv_x + inv_w > inv_xmax) inv_w = inv_xmax - inv_x;
+        inv_y = inv_bot - cur_lines * 16 - 1; inv_h = cur_lines * 16 + 2;
+        if (!scr_take(inv_w * inv_h, inv_one ? 1 : 2)) return;     /* 빈 RAM 없음 → 이 쪽은 안 그림 */
         inv_has = 1; inv_page = cur_page;
     }
-    for (b = 0; b < 2; b++) if ((mask >> b & 1) && !hasb[b]) {   /* 그 버퍼에 처음: 배경 떠 두기 */
+    for (b = 0; b < 2; b++) if ((mask >> b & 1) && !hasb[b]) {   /* 그 버퍼에 처음: 배경 떠 두기(한 장이면 처음 한 번만) */
         br.x = b * 320 + inv_x; br.y = inv_y; br.w = inv_w; br.h = inv_h;
-        store_image(&br, SCR_BG(b)); draw_sync(0); hasb[b] = 1;
+        if (!inv_one || !(hasb[0] | hasb[1])) { store_image(&br, SCR_BG(inv_one ? 0 : b)); draw_sync(0); }
+        hasb[b] = 1;
     }
+    y0 = inv_bot - cur_lines * 16;
     draw_sync(0);
     st = GPUSTAT;
-    for (b = 0; b < 2; b++) if (mask >> b & 1) {
-        u32 x = (u32)b * 320;
-        pk_a[1] = 0xE3000000u | x;
-        pk_a[2] = 0xE4000000u | (239u << 10) | (x + 319);
-        pk_a[3] = 0xE5000000u | (x & 0x7FF);
-        pk_a[4] = tex_e1(st & 0x400); pk_a[5] = 0x01000000u;
-        n = sprts(134 - cur_lines * 16);
-        pk_z[1] = 0xE1000000u | (st & 0x7FF) | (((st >> 15) & 1) << 11);   /* GPU 상태 그대로 되돌림 */
-        pk_z[2] = 0xE3000000u | ((u32)env[1] << 10) | (u32)env[0];
-        pk_z[3] = 0xE4000000u | ((u32)(env[1] + env[3] - 1) << 10) | (u32)(env[0] + env[2] - 1);
-        pk_z[4] = 0xE5000000u | (((u32)env[5] & 0x7FF) << 11) | ((u32)env[4] & 0x7FF);
-        link(5, n, 4);
-        ((void (*)(void *))orig_ot)(pk_a);
-        draw_sync(0);
+    store_image(&cr, fbak + 40 * 32); draw_sync(0);
+    load_image(&cr, clut);
+    for (l = 0; l < cur_lines; l++) {
+        RECT tr = {TEX_X, TEX_Y + l * 32, 40, 32};
+        store_image(&tr, fbak); draw_sync(0);
+        load_image(&tr, pix + l * 32 * STRIDE);
+        for (b = 0; b < 2; b++) if (mask >> b & 1) {
+            u32 x = (u32)b * 320;
+            pk_a[1] = 0xE3000000u | x;
+            pk_a[2] = 0xE4000000u | (239u << 10) | (x + 319);
+            pk_a[3] = 0xE5000000u | (x & 0x7FF);
+            pk_a[4] = tex_e1(st & 0x400); pk_a[5] = 0x01000000u;
+            sprts_line(y0, l);
+            pk_z[1] = 0xE1000000u | (st & 0x7FF) | (((st >> 15) & 1) << 11);   /* GPU 상태 그대로 되돌림 */
+            pk_z[2] = 0xE3000000u | ((u32)env[1] << 10) | (u32)env[0];
+            pk_z[3] = 0xE4000000u | ((u32)(env[1] + env[3] - 1) << 10) | (u32)(env[0] + env[2] - 1);
+            pk_z[4] = 0xE5000000u | (((u32)env[5] & 0x7FF) << 11) | ((u32)env[4] & 0x7FF);
+            link(5, 2, 4);
+            ((void (*)(void *))orig_ot)(pk_a);
+            draw_sync(0);
+        }
+        load_image(&tr, fbak); draw_sync(0);                      /* 빌린 VRAM 돌려줌 */
     }
-    load_image(&tr, SCR);                                      /* 빌린 VRAM 돌려줌 */
-    draw_sync(0);
+    load_image(&cr, fbak + 40 * 32); draw_sync(0);
 }
 
 static s32 inv_mode(void)
@@ -452,10 +449,13 @@ static s32 inv_mode(void)
 }
 
 /* 넘기는 화면: PutDispEnv 입구 — de = 막 보여 줄 DISPENV(disp.x, disp.y) */
+static u32 map_tick = 0x80000000u;
+
 void on_disp(const short *de, u32 ra)
 {
     disp_tick = VCOUNT;
     if (ra == RA_FIELD_DISP) return;                          /* 필드 주 루프 */
+    if ((s32)(VCOUNT - map_tick) <= 3) return;               /* 지도·전망 화면: 패드 쪽(map_pad)이 그림 */
     if (!inv_mode() || !de || de[1] != 0 || (de[0] != 0 && de[0] != 320)) return;
     inv_draw(de[0] ? 2 : 1);
 }
@@ -529,6 +529,25 @@ void on_pad(u32 ra)
     const short *d = (const short *)disp_ptr;
     if (ra == RA_FIELD_PAD) return;                           /* 필드 주 루프 */
     if (ra == RA_SIGN_PAD) { sign_pad(); return; }
+    if (ra == RA_MAP_PAD) {                                   /* 지도·전망: 두 버퍼 같은 자리(필드 자리)에 프레임마다, 배경 한 장 */
+        const short *d = (const short *)disp_ptr;
+        if (VCOUNT == inv_tick) return;
+        inv_tick = VCOUNT;
+        if ((s32)(VCOUNT - map_tick) > 3) {                   /* 들어옴: 인벤토리 기록 버리고 자리 바꿈 */
+            if (inv_has) inv_restore();
+            hasb[0] = hasb[1] = 0; inv_has = 0;
+        }
+        map_tick = VCOUNT;
+        if (!d || d[1] != 0 || (d[0] != 0 && d[0] != 320)) return;
+        inv_cx = 120; inv_bot = 236; inv_xmin = 1; inv_xmax = 240; inv_one = 1;
+        inv_draw(3);
+        return;
+    }
+    if (inv_one) {                                            /* 지도에서 인벤토리로: 자리 되돌림 */
+        if (inv_has) inv_restore();
+        hasb[0] = hasb[1] = 0; inv_has = 0;
+        inv_cx = 220; inv_bot = 134; inv_xmin = 124; inv_xmax = 316; inv_one = 0;
+    }
     if (!inv_mode() || !d || VCOUNT == inv_tick) return;
     inv_tick = VCOUNT;
     if ((s32)(VCOUNT - disp_tick) <= 3) return;

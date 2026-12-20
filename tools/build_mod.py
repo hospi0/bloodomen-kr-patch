@@ -5,7 +5,7 @@
 import os, struct, subprocess, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE)
 ZIG = r'C:\claude\utils\zig-x86_64-windows-0.17.0\zig.exe'
-BASE = 0x801F6C00; LIMIT = 0x801FE000   # 스택 가장 깊은 흔적 0x801FF241(스테이트 44장, 12-20 재확인) — 여유 4.6 KB · 12-20 필드 떠 두기 fbak·표지판 화면 처리 모듈 안으로
+BASE = 0x801F6C00; LIMIT = 0x801FE400   # 스택 가장 깊은 흔적 0x801FF241(스테이트 47장, 12-20 재확인) — 여유 3.6 KB · 12-20 필드·표지판·인벤토리·지도 VRAM 떠 두기 fbak 모듈 안
 CFLAGS = ['-target', 'mipsel-freestanding-none', '-mcpu=mips1', '-Os', '-fno-pic', '-mno-abicalls', '-G0',
           '-ffreestanding', '-fno-builtin', '-fomit-frame-pointer', '-mno-check-zero-division', '-Wall', '-Werror=implicit-function-declaration']
 
