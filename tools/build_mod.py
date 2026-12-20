@@ -41,7 +41,8 @@ def elf_sec(path, name):
 def build(index):
     idx = sorted(index)
     src = '#include "%s"\n' % os.path.join(ROOT, 'src', 'sub.c').replace(chr(92), '/')
-    src += 'const IDX sub_index[] = {\n' + ''.join('  {%d, %d, %d, 0, 0},\n' % e for e in idx) + '};\n'
+    assert all(k < 0x4000 and 1 <= n <= 3 for k, _, n in idx)   # 12-20: 항목 4 B(키 14비트 + 섹터 수 2비트, 섹터) — 모듈 자리 마련
+    src += 'const IDX sub_index[] = {\n' + ''.join('  {%d, %d},\n' % (k | (n << 14), sc) for k, sc, n in idx) + '};\n'
     src += 'const u32 sub_count = %d;\n' % len(idx)
     od = os.path.join(ROOT, 'work', 'mod'); os.makedirs(od, exist_ok=True)
     cf = os.path.join(od, 'sub_all.c'); open(cf, 'w').write(src)

@@ -45,7 +45,9 @@ typedef struct { short x, y, w, h; } RECT;
 #define MAXL 3
 #define CHUNK_MAX (3 * 2048)
 
-typedef struct { u16 key, sec; u8 nsec, pad; u16 pad2; } IDX;
+typedef struct { u16 kn, sec; } IDX;   /* kn = 키(14비트) | 섹터 수 << 14 */
+#define IKEY(e) ((e)->kn & 0x3FFF)
+#define INSEC(e) ((e)->kn >> 14)
 extern const IDX sub_index[];
 extern const u32 sub_count;
 
@@ -63,6 +65,7 @@ void on_disp(const short *de, u32 ra);
 #define RA_FIELD_DISP 0x800139A8u    /* 0x800139A0 jal PutDispEnv */
 #define RA_FIELD_PAD 0x800265CCu     /* 0x800265C4 jal 패드 읽기(0x800265BC 안) */
 #define RA_MAP_PAD 0x8003FB8Cu       /* 지도·전망 그림 화면(0x8003F9CC): 0x8003FB84 jal 패드 읽기 루프 — 프레임마다 작은 그림 + 넘김(0x8004250C/0x80042574) + 보이는 버퍼 전체를 그리는 버퍼로 복사(0x800424B0) (12-20 5·6번 스테이트) */
+#define RA_VISTA_PAD 0x80041A9Cu     /* 경치 그림 화면(0x80041878): 24비트 그림(DISPENV isrgb24) 한 번 올리고 음성 + 0x80041A94 jal 패드 읽기 루프 (12-20 «무지개 글자» 스크린샷) */
 #define RA_SIGN_PAD 0x800756E8u      /* 표지판 그림 화면(0x80075488): 그림틀 한 번 그리고 멈춘 채 음성 + 0x800756E0 jal 패드 읽기 루프(12-20 «Ziegsturhl» 스테이트) */
 extern void tr_voice(void), tr_inv(void), tr_vs(void), tr_ot(void), tr_env(void), tr_disp(void), tr_pad(void), orig_ot(void);
 
@@ -182,15 +185,15 @@ static void start(s32 key, s32 kind, s32 id)
     active = 0; ld_state = L_NONE;
     while (lo <= hi) {
         s32 m = (lo + hi) >> 1;
-        if (sub_index[m].key == key) {
+        if (IKEY(&sub_index[m]) == key) {
             const IDX *e = &sub_index[m];
-            if (e->nsec > CHUNK_MAX / 2048) return;
-            ld_off = e->sec * 2048; ld_nsec = e->nsec; ld_key = key; ld_try = 0; ld_state = L_WANT;
+            if (INSEC(e) > CHUNK_MAX / 2048) return;
+            ld_off = e->sec * 2048; ld_nsec = INSEC(e); ld_key = key; ld_try = 0; ld_state = L_WANT;
             clut[0] = 0x0000; clut[1] = 0x8421; clut[2] = 0x7FFF; clut[3] = 0x6318;
             cur_kind = kind; cur_id = id; t_start = VCOUNT; cur_page = -1; cur_cx = -1; active = 1;
             return;
         }
-        if (sub_index[m].key < key) lo = m + 1; else hi = m - 1;
+        if (IKEY(&sub_index[m]) < key) lo = m + 1; else hi = m - 1;
     }
 }
 
@@ -318,8 +321,9 @@ static s32 scr_take(s32 each, s32 nb)          /* 글자 자리 한 장 each(u16
  * VRAM (896,0) 은 지역에 따라 게임 텍스처 자리(12-20 실기 «모르타니우스 뒤로 자막 없음» 스테이트: 3,880 화소 중 3,531 사용)
  * → 한 줄씩 «원래 내용 떠 두기 → 그 줄 올리기 → 그리기 → 되돌리기». 떠 둘 곳은 모듈 안 fbak(2.6 KB).
  *   ⛔ 예전엔 게임 RAM 0x8019FF00 을 빌렸는데(0 일 때만) 큰 지역은 레벨 자료가 거기까지 차서 필드 자막이 통째로 안 나왔음. */
-static u16 fbak[40 * 32 + 16];
+static u16 fbak[40 * 32 + 16] __attribute__((aligned(4)));
 static s32 sign_page = -1, sign_bx, sign_x, sign_y, sign_w, sign_h;
+static s32 vis_page = -1, vis_x, vis_y, vis_w, vis_h;
 
 static void sprts_line(s32 y0, s32 l)
 {
@@ -341,6 +345,7 @@ void on_vs(u32 ra)
     if (ra != RA_FIELD_VS && (s32)(VCOUNT - lastot) > 3) return;        /* DrawOTag 루프가 아님(인벤토리 «음성 끝 기다리기» VSync 등) — 인벤토리 기록은 그대로 */
     inv_has = 0; hasb[0] = hasb[1] = 0;            /* 게임 화면: 인벤토리 기록은 버림(매 프레임 다시 그림) */
     sign_page = -1;                                /* 표지판 화면을 떠남: 필드가 다시 그림 */
+    vis_page = -1;
     if (scr_ok) scr_clear();
     q = cur_q();
     if (!q || !env_ok()) return;
@@ -524,11 +529,62 @@ static void sign_pad(void)
     sign_page = cur_page;
 }
 
+/* 경치 그림 화면: 24비트 화면이라 GPU 로 못 그림 → CPU 로 화소를 찍음.
+ * 글자 자리 24비트 화소를 정지 화면 빌린 RAM(scr_take, 레벨 버퍼 끝)에 떠 두고(= 지울 때 배경),
+ * 줄마다 그 사본에 글자(몸통 흰색·테두리 검정)를 찍어 fbak 에서 한 줄씩 LoadImage. 화면 아래 가운데(x 160, HUD 없음). */
+static void vis_erase(void)
+{
+    RECT r;
+    if (vis_page < 0) return;
+    r.x = vis_x * 3 / 2; r.y = vis_y; r.w = vis_w * 3 / 2; r.h = vis_h;
+    draw_sync(0); load_image(&r, scr_base); draw_sync(0);
+    scr_clear(); vis_page = -1;
+}
+
+static void vista_pad(void)
+{
+    const u8 *d = (const u8 *)disp_ptr;
+    const u16 *q;
+    u8 *row = (u8 *)fbak;
+    s32 yy, x, y0;
+    RECT r;
+    if (!d || !d[17]) return;                                /* DISPENV.isrgb24 */
+    q = cur_q();
+    if (vis_page >= 0 && (!q || cur_page != vis_page)) vis_erase();
+    if (!q || vis_page == cur_page) return;
+    if (cur_cx != 160) { compose(q, 160); cur_cx = 160; }
+    vis_x = (160 - (cur_maxw >> 1) - 4) & ~3; vis_w = (cur_maxw + 12) & ~3;   /* 4 화소 단위(하프워드 짝수) */
+    if (vis_x < 0) vis_x = 0;
+    if (vis_x + vis_w > 320) vis_w = 320 - vis_x;
+    y0 = 236 - cur_lines * 16; vis_y = y0 - 1; vis_h = cur_lines * 16 + 2;
+    if (!scr_take((3 * vis_w * vis_h + 1) / 2, 1)) return;
+    r.x = vis_x * 3 / 2; r.y = vis_y; r.w = vis_w * 3 / 2; r.h = vis_h;
+    draw_sync(0); store_image(&r, scr_base); draw_sync(0);
+    for (yy = 0; yy < vis_h; yy++) {
+        const u8 *src = (const u8 *)scr_base + yy * vis_w * 3;
+        s32 ly = vis_y + yy - y0, ln = ly >> 4, gy = ly & 15;
+        RECT rr;
+        for (x = 0; x < vis_w * 3; x++) row[x] = src[x];
+        if (ly >= 0 && ln < cur_lines)
+            for (x = 0; x < vis_w; x++) {
+                s32 lx = vis_x + x, half = lx >= 160, col = lx - half * 160, v;
+                const u8 *p = pix + ((ln * 2 + half) * 16 + gy) * STRIDE + (col >> 1);
+                v = (col & 1) ? (*p >> 4) : (*p & 15);
+                if (v == 1) row[x * 3] = row[x * 3 + 1] = row[x * 3 + 2] = 8;
+                else if (v >= 2) row[x * 3] = row[x * 3 + 1] = row[x * 3 + 2] = 248;
+            }
+        rr.x = vis_x * 3 / 2; rr.y = vis_y + yy; rr.w = vis_w * 3 / 2; rr.h = 1;
+        load_image(&rr, row); draw_sync(0);
+    }
+    vis_page = cur_page;
+}
+
 void on_pad(u32 ra)
 {
     const short *d = (const short *)disp_ptr;
     if (ra == RA_FIELD_PAD) return;                           /* 필드 주 루프 */
     if (ra == RA_SIGN_PAD) { sign_pad(); return; }
+    if (ra == RA_VISTA_PAD) { vista_pad(); return; }
     if (ra == RA_MAP_PAD) {                                   /* 지도·전망: 두 버퍼 같은 자리(필드 자리)에 프레임마다, 배경 한 장 */
         const short *d = (const short *)disp_ptr;
         if (VCOUNT == inv_tick) return;
