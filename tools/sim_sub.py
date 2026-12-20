@@ -46,7 +46,7 @@ class Sim:
             if e[i] != e0[i]: ram[0x10000 + i - 0x800] = e[i]
         for adr in list(HOOK_SITES) + [0x8007F678] + list(range(build.STUB, build.STUB_END, 4)):     # 옛 시험판 흔적 지움
             o = adr - 0x80010000 + 0x800; ram[0x10000 + o - 0x800:0x10000 + o - 0x800 + 8] = e[o:o + 8]
-        ram[0x1F6C00:0x1FD000] = bytes(0x6400)
+        ram[0x1F6C00:0x1FD800] = bytes(0x6C00)
         ram[0x19FF00:0x19FF00 + 47808] = bytes(47808)          # 빌린 RAM(원래 게임에선 0 — 실기 스테이트엔 옛 판 흔적)
         self.u.mem_write(0, bytes(ram)); self.u.mem_write(P(JR), b'\x08\x00\xe0\x03' + b'\0' * 4)
         self.u.mem_write(0x1F801814, struct.pack('<I', 0x1480240D))     # GPUSTAT: 텍스처 페이지 0x0D·dfe
@@ -182,6 +182,8 @@ def main(state, name, where=''):
     kind = subpack.KIND[''.join(c for c in name if c.isalpha())]; idn = int(''.join(c for c in name if c.isdigit()))
     inv = kind == 3 or where == 'inv'
     s.env(); s.disp(0)
+    LV = bytes((i * 37 + 11) & 0xFF | 1 for i in range(7760))             # 12-20: 큰 지역 = 0x8019FF00 에 레벨 자료(실기 «모르타니우스 뒤 자막 없음»)
+    if not inv: s.u.mem_write(P(0x8019FF00), LV)
     if inv: s.w32(s.sym['lastot'], s.r32(0x80095384) - 100); s.tick(10)          # 정지 화면(PutDispEnv 안 부름)
     nread = len(s.reads)
     frame = (lambda: s.pad()) if inv else (lambda: (s.game_ot(), s.vs(0)))
@@ -214,8 +216,9 @@ def main(state, name, where=''):
             nd2 = len(s.draws); s.pad(); assert len(s.draws) == nd2, '게임 화면에서 패드 쪽이 그림'
         assert (s.vram[0:97, 896:936] == s.vram0[0:97, 896:936]).all(), '빌린 VRAM 안 돌려줌'      # 필드도 빌렸다 돌려줌(12-13 HUD 찌꺼기)
         if not inv:
-            assert s.loads[nload:][-3:] == [(896, 0, 40, 96), (896, 96, 16, 1), (896, 0, 40, 97)], s.loads[nload:]
-            assert not any(s.u.mem_read(P(0x8019FF00), 7760)), '필드 빌린 RAM 안 비움'
+            nl_ = s.r32(s.sym['cur_lines']); ld = s.loads[nload:]
+            assert ld == [(896, 96, 16, 1)] + [(896, l * 32, 40, 32) for l in range(nl_) for _ in (0, 1)] + [(896, 96, 16, 1)], ld
+            assert bytes(s.u.mem_read(P(0x8019FF00), 7760)) == LV, '필드가 게임 RAM 0x8019FF00 을 건드림'
         s.shot(0, os.path.join(ROOT, 'work', 'preview', 'sim_%s_%d.png' % (name, pi)))
         diff = np.argwhere(s.vram[0:240, 0:320] != s.vram0[0:240, 0:320])
         cx = 220 if inv else 120; mid = (diff[:, 1].min() + diff[:, 1].max()) / 2
@@ -224,7 +227,7 @@ def main(state, name, where=''):
             assert diff[:, 0].min() >= 84 and diff[:, 0].max() <= 134 and diff[:, 1].min() >= 124 and diff[:, 1].max() <= 316, ('석상 아래 밖', diff.min(0), diff.max(0))
             assert (s.vram[0:240, 320:640] != s.vram0[0:240, 320:640]).any(), '버퍼 B 에 안 그림'
         else: assert diff[:, 0].max() < 236
-        nl = len(s.loads); s.tick(); (s.pad() if inv else (s.game_ot(), s.vs(0))); assert inv or len(s.loads) == nl + 3, '필드: 프레임마다 올리고 돌려줘야 함'
+        nl = len(s.loads); s.tick(); (s.pad() if inv else (s.game_ot(), s.vs(0))); assert inv or len(s.loads) == nl + 2 + 2 * s.r32(s.sym['cur_lines']), '필드: 프레임마다 올리고 돌려줘야 함'
     s.w32(0x80095384, t0 + int(times[-1][1] * 60) + 5); nd = len(s.draws)
     if inv:
         s.pad()

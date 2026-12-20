@@ -11,7 +11,7 @@ HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE);
 import cdecc, subpack, build_mod, gfx_kr, end_kr
 import keystone
 
-SRC = r'C:\claude\roms\ps\Blood Omen - Legacy of Kain (USA)\Blood Omen - Legacy of Kain (USA).bin'
+SRC = r'D:\hospi\My Documents\한글패치\PS1\ps\Blood Omen - Legacy of Kain (USA)\Blood Omen - Legacy of Kain (USA).bin'   # 12-20: C:\claude\roms 사본은 12-17 정리로 지워짐 → D: 원본(읽기만)
 SRC_MD5 = '9515b7c88e003088cdfd818daf9231fc'
 NAME = 'Blood Omen - Legacy of Kain (USA)'
 SEC = 2352

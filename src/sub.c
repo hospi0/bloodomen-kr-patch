@@ -252,14 +252,6 @@ static const u16 *cur_q(void)
     return q;
 }
 
-static void upload(void)                          /* 짠 조각 그대로 다시 올림(빌린 자리 — 매 프레임) */
-{
-    RECT r = {TEX_X, TEX_Y, STRIDE / 2, MAXL * 2 * 16};
-    RECT c = {TEX_X, TEX_Y + 96, 16, 1};
-    load_image(&r, pix);
-    load_image(&c, clut);
-}
-
 static void prepare(const u16 *q, s32 cx)
 {
     if (cx != cur_cx) {
@@ -333,41 +325,52 @@ static void scr_clear(void)
     scr_ok = 0;
 }
 
-/* 게임 화면: VSync 입구(DrawOTag 루프가 돌 때만) */
-static s32 fld_zero(void)                         /* 필드: SCR 앞 3880 u16(VRAM 떠 둘 자리)만 */
+/* 게임 화면: VSync 입구(DrawOTag 루프가 돌 때만).
+ * VRAM (896,0) 은 지역에 따라 게임 텍스처 자리(12-20 실기 «모르타니우스 뒤로 자막 없음» 스테이트: 3,880 화소 중 3,531 사용)
+ * → 한 줄씩 «원래 내용 떠 두기 → 그 줄 올리기 → 그리기 → 되돌리기». 떠 둘 곳은 모듈 안 fbak(2.6 KB).
+ *   ⛔ 예전엔 게임 RAM 0x8019FF00 을 빌렸는데(0 일 때만) 큰 지역은 레벨 자료가 거기까지 차서 필드 자막이 통째로 안 나왔음. */
+static u16 fbak[40 * 32 + 16];
+
+static void sprts_line(s32 y0, s32 l)
 {
-    const u32 *p = (const u32 *)SCR;
-    s32 i;
-    for (i = 0; i < 1940; i++) if (p[i]) return 0;
-    return 1;
+    s32 h;
+    for (h = 0; h < 2; h++) {
+        pk_s[h][1] = 0x65000000u;
+        pk_s[h][2] = ((u32)(y0 + l * 16) << 16) | (u32)(h * 160);
+        pk_s[h][3] = (CLUT_ID << 16) | ((u32)((l * 2 + h) * 16) << 8);
+        pk_s[h][4] = (16u << 16) | 160u;
+    }
 }
 
 void on_vs(u32 ra)
 {
     const u16 *q;
-    s32 n;
+    s32 l, y0;
     u32 e1;
-    RECT tr = {TEX_X, TEX_Y, 40, 97};
+    RECT cr = {TEX_X, TEX_Y + 96, 16, 1};
     if (ra != RA_FIELD_VS && (s32)(VCOUNT - lastot) > 3) return;        /* DrawOTag 루프가 아님(인벤토리 «음성 끝 기다리기» VSync 등) — 인벤토리 기록은 그대로 */
     inv_has = 0; hasb[0] = hasb[1] = 0;            /* 게임 화면: 인벤토리 기록은 버림(매 프레임 다시 그림) */
     if (scr_ok) scr_clear();
     q = cur_q();
     if (!q || !env_ok()) return;
-    if (!fld_zero()) return;                       /* 빌릴 RAM 이 0 이 아니면 안 그림(남의 자료) */
-    /* VRAM (896,0) 빌리기: 장면에 따라 HUD 빈칸 그림이 이 자리를 읽음(실기 12-13 여관 «오른쪽 찌꺼기 깜빡임»)
-       → 원래 내용 떠 두기 → 우리 조각 올려 그리기 → 그리기 끝나면 바로 되돌림 */
+    if (cur_cx != 120) { compose(q, 120); cur_cx = 120; }   /* 놀이 화면 0~239 가운데(HUD 패널 x 240~) */
+    e1 = env_e1(); y0 = 232 - cur_lines * 16;
     draw_sync(0);
-    store_image(&tr, SCR); draw_sync(0);
-    if (cur_cx == 120) upload(); else prepare(q, 120);   /* 놀이 화면 0~239 가운데(HUD 패널 x 240~) */
-    e1 = env_e1();
-    pk_a[1] = tex_e1(e1 & 0x400); pk_a[2] = 0x01000000u;
-    n = sprts(232 - cur_lines * 16);
-    pk_z[1] = e1;
-    link(2, n, 1);
-    ((void (*)(void *))orig_ot)(pk_a);
-    draw_sync(0);
-    load_image(&tr, SCR); draw_sync(0);            /* 빌린 VRAM 돌려줌 */
-    { u32 *p = (u32 *)SCR; s32 i; for (i = 0; i < 1940; i++) p[i] = 0; }
+    store_image(&cr, fbak + 40 * 32); draw_sync(0);
+    load_image(&cr, clut);
+    for (l = 0; l < cur_lines; l++) {
+        RECT tr = {TEX_X, TEX_Y + l * 32, 40, 32};
+        store_image(&tr, fbak); draw_sync(0);
+        load_image(&tr, pix + l * 32 * STRIDE);
+        pk_a[1] = tex_e1(e1 & 0x400); pk_a[2] = 0x01000000u;
+        sprts_line(y0, l);
+        pk_z[1] = e1;
+        link(2, 2, 1);
+        ((void (*)(void *))orig_ot)(pk_a);
+        draw_sync(0);
+        load_image(&tr, fbak); draw_sync(0);       /* 빌린 VRAM 돌려줌 */
+    }
+    load_image(&cr, fbak + 40 * 32); draw_sync(0);
 }
 
 /* 인벤토리(DrawOTag 안 쓰는 화면).
