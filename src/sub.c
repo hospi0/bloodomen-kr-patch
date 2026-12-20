@@ -454,13 +454,15 @@ static s32 inv_mode(void)
 }
 
 /* 넘기는 화면: PutDispEnv 입구 — de = 막 보여 줄 DISPENV(disp.x, disp.y) */
-static u32 map_tick = 0x80000000u;
+static u32 map_tick;
+static s32 map_on;                                 /* 지도·전망 화면에 들어온 적 있음 — ⛔ map_tick 초깃값만으론 부호 넘침으로 «방금 지도» 가 늘 참(12-20 인벤토리 안 나옴) */
+#define MAP_RECENT() (map_on && (s32)(VCOUNT - map_tick) <= 3)
 
 void on_disp(const short *de, u32 ra)
 {
     disp_tick = VCOUNT;
     if (ra == RA_FIELD_DISP) return;                          /* 필드 주 루프 */
-    if ((s32)(VCOUNT - map_tick) <= 3) return;               /* 지도·전망 화면: 패드 쪽(map_pad)이 그림 */
+    if (MAP_RECENT()) return;                                 /* 지도·전망 화면: 패드 쪽(map_pad)이 그림 */
     if (!inv_mode() || !de || de[1] != 0 || (de[0] != 0 && de[0] != 320)) return;
     inv_draw(de[0] ? 2 : 1);
 }
@@ -589,11 +591,11 @@ void on_pad(u32 ra)
         const short *d = (const short *)disp_ptr;
         if (VCOUNT == inv_tick) return;
         inv_tick = VCOUNT;
-        if ((s32)(VCOUNT - map_tick) > 3) {                   /* 들어옴: 인벤토리 기록 버리고 자리 바꿈 */
+        if (!MAP_RECENT()) {                                  /* 들어옴: 인벤토리 기록 버리고 자리 바꿈 */
             if (inv_has) inv_restore();
             hasb[0] = hasb[1] = 0; inv_has = 0;
         }
-        map_tick = VCOUNT;
+        map_tick = VCOUNT; map_on = 1;
         if (!d || d[1] != 0 || (d[0] != 0 && d[0] != 320)) return;
         inv_cx = 120; inv_bot = 236; inv_xmin = 1; inv_xmax = 240; inv_one = 1;
         inv_draw(3);
