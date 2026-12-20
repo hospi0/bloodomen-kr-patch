@@ -46,7 +46,7 @@ class Sim:
             if e[i] != e0[i]: ram[0x10000 + i - 0x800] = e[i]
         for adr in list(HOOK_SITES) + [0x8007F678] + list(range(build.STUB, build.STUB_END, 4)):     # 옛 시험판 흔적 지움
             o = adr - 0x80010000 + 0x800; ram[0x10000 + o - 0x800:0x10000 + o - 0x800 + 8] = e[o:o + 8]
-        ram[0x1F6C00:0x1FD800] = bytes(0x6C00)
+        ram[0x1F6C00:0x1FE000] = bytes(0x7400)
         ram[0x19FF00:0x19FF00 + 47808] = bytes(47808)          # 빌린 RAM(원래 게임에선 0 — 실기 스테이트엔 옛 판 흔적)
         self.u.mem_write(0, bytes(ram)); self.u.mem_write(P(JR), b'\x08\x00\xe0\x03' + b'\0' * 4)
         self.u.mem_write(0x1F801814, struct.pack('<I', 0x1480240D))     # GPUSTAT: 텍스처 페이지 0x0D·dfe

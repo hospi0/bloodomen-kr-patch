@@ -62,6 +62,7 @@ void on_disp(const short *de, u32 ra);
 #define RA_FIELD_VS 0x80013988u      /* 0x80013980 jal VSync */
 #define RA_FIELD_DISP 0x800139A8u    /* 0x800139A0 jal PutDispEnv */
 #define RA_FIELD_PAD 0x800265CCu     /* 0x800265C4 jal 패드 읽기(0x800265BC 안) */
+#define RA_SIGN_PAD 0x800756E8u      /* 표지판 그림 화면(0x80075488): 그림틀 한 번 그리고 멈춘 채 음성 + 0x800756E0 jal 패드 읽기 루프(12-20 «Ziegsturhl» 스테이트) */
 extern void tr_voice(void), tr_inv(void), tr_vs(void), tr_ot(void), tr_env(void), tr_disp(void), tr_pad(void), orig_ot(void);
 
 __attribute__((section(".head"), used)) const u32 head[2] = { 0x4255534B, (u32)init };
@@ -330,6 +331,7 @@ static void scr_clear(void)
  * → 한 줄씩 «원래 내용 떠 두기 → 그 줄 올리기 → 그리기 → 되돌리기». 떠 둘 곳은 모듈 안 fbak(2.6 KB).
  *   ⛔ 예전엔 게임 RAM 0x8019FF00 을 빌렸는데(0 일 때만) 큰 지역은 레벨 자료가 거기까지 차서 필드 자막이 통째로 안 나왔음. */
 static u16 fbak[40 * 32 + 16];
+static s32 sign_page = -1, sign_bx, sign_x, sign_y, sign_w, sign_h;
 
 static void sprts_line(s32 y0, s32 l)
 {
@@ -350,6 +352,7 @@ void on_vs(u32 ra)
     RECT cr = {TEX_X, TEX_Y + 96, 16, 1};
     if (ra != RA_FIELD_VS && (s32)(VCOUNT - lastot) > 3) return;        /* DrawOTag 루프가 아님(인벤토리 «음성 끝 기다리기» VSync 등) — 인벤토리 기록은 그대로 */
     inv_has = 0; hasb[0] = hasb[1] = 0;            /* 게임 화면: 인벤토리 기록은 버림(매 프레임 다시 그림) */
+    sign_page = -1;                                /* 표지판 화면을 떠남: 필드가 다시 그림 */
     if (scr_ok) scr_clear();
     q = cur_q();
     if (!q || !env_ok()) return;
@@ -458,10 +461,74 @@ void on_disp(const short *de, u32 ra)
 }
 
 /* 정지 화면: 패드 읽기 입구(그 회 그리기 끝난 뒤) — 두 버퍼 모두. 넘기는 화면이면 on_disp 가 함 */
+/* 표지판 그림 화면: 두 버퍼에 같은 그림을 한 번 그려 두고 단추 누를 때까지 다시 안 그림(PutDispEnv·DrawOTag 없음).
+ * → 보이는 버퍼에만 그림틀 아래 가운데(필드와 같은 x 120·아래 236)에 쪽마다 한 번 그림,
+ *   지울 땐 반대 버퍼 같은 자리를 VRAM 복사(0x80) — 게임 RAM 안 씀(두 버퍼는 x 0 한 줄 빼고 같음 확인).
+ *   화면을 떠나면 필드가 다시 그리므로 기록만 버림(on_vs). */
+
+static void sign_erase(void)
+{
+    if (sign_page < 0) return;
+    draw_sync(0);
+    pk_a[1] = 0x80000000u;
+    pk_a[2] = ((u32)sign_y << 16) | (u32)(320 - sign_bx + sign_x);
+    pk_a[3] = ((u32)sign_y << 16) | (u32)(sign_bx + sign_x);
+    pk_a[4] = ((u32)sign_h << 16) | (u32)sign_w;
+    link(4, 0, 0);
+    ((void (*)(void *))orig_ot)(pk_a);
+    draw_sync(0);
+    sign_page = -1;
+}
+
+static void sign_pad(void)
+{
+    const short *d = (const short *)disp_ptr, *env = (const short *)env_ptr;
+    const u16 *q;
+    s32 l, y0;
+    u32 st, bx;
+    RECT cr = {TEX_X, TEX_Y + 96, 16, 1};
+    if (!d || !env || d[1] != 0 || (d[0] != 0 && d[0] != 320)) return;
+    q = cur_q();
+    if (sign_page >= 0 && (!q || cur_page != sign_page || sign_bx != d[0])) sign_erase();
+    if (!q || sign_page == cur_page) return;
+    bx = (u32)d[0];
+    if (cur_cx != 120) { compose(q, 120); cur_cx = 120; }
+    y0 = 236 - cur_lines * 16;
+    sign_bx = bx; sign_x = 120 - (cur_maxw >> 1) - 3; sign_w = cur_maxw + 6;
+    if (sign_x < 1) sign_x = 1;
+    if (sign_x + sign_w > 240) sign_w = 240 - sign_x;
+    sign_y = y0 - 1; sign_h = cur_lines * 16 + 2;
+    draw_sync(0);
+    st = GPUSTAT;
+    store_image(&cr, fbak + 40 * 32); draw_sync(0);
+    load_image(&cr, clut);
+    for (l = 0; l < cur_lines; l++) {
+        RECT tr = {TEX_X, TEX_Y + l * 32, 40, 32};
+        store_image(&tr, fbak); draw_sync(0);
+        load_image(&tr, pix + l * 32 * STRIDE);
+        pk_a[1] = 0xE3000000u | bx;
+        pk_a[2] = 0xE4000000u | (239u << 10) | (bx + 319);
+        pk_a[3] = 0xE5000000u | (bx & 0x7FF);
+        pk_a[4] = tex_e1(st & 0x400); pk_a[5] = 0x01000000u;
+        sprts_line(y0, l);
+        pk_z[1] = 0xE1000000u | (st & 0x7FF) | (((st >> 15) & 1) << 11);   /* GPU 상태 그대로 되돌림 */
+        pk_z[2] = 0xE3000000u | ((u32)env[1] << 10) | (u32)env[0];
+        pk_z[3] = 0xE4000000u | ((u32)(env[1] + env[3] - 1) << 10) | (u32)(env[0] + env[2] - 1);
+        pk_z[4] = 0xE5000000u | (((u32)env[5] & 0x7FF) << 11) | ((u32)env[4] & 0x7FF);
+        link(5, 2, 4);
+        ((void (*)(void *))orig_ot)(pk_a);
+        draw_sync(0);
+        load_image(&tr, fbak); draw_sync(0);
+    }
+    load_image(&cr, fbak + 40 * 32); draw_sync(0);
+    sign_page = cur_page;
+}
+
 void on_pad(u32 ra)
 {
     const short *d = (const short *)disp_ptr;
     if (ra == RA_FIELD_PAD) return;                           /* 필드 주 루프 */
+    if (ra == RA_SIGN_PAD) { sign_pad(); return; }
     if (!inv_mode() || !d || VCOUNT == inv_tick) return;
     inv_tick = VCOUNT;
     if ((s32)(VCOUNT - disp_tick) <= 3) return;
