@@ -8,9 +8,9 @@ r"""배포 묶음 — dist/<NAME>/ : 트랙 1 xdelta + xdelta.exe + readme.txt(C
 import hashlib, os, shutil, subprocess, sys, zipfile
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE)
 
-VER = 'v0.9'
+VER = 'v0.91'
 XDELTA = r'C:\claude\utils\xdelta.exe'
-SRC = r'C:\claude\roms\ps\Blood Omen - Legacy of Kain (USA)\Blood Omen - Legacy of Kain (USA).bin'   # 원본(읽기만)
+SRC = r'D:\hospi\My Documents\한글패치\PS1\ps\Blood Omen - Legacy of Kain (USA)\Blood Omen - Legacy of Kain (USA).bin'   # 원본(읽기만) — 12-20 C: 사본 지워짐
 OUT = os.path.join(ROOT, 'work', 'build', 'Blood Omen - Legacy of Kain (USA).bin')                  # build.py 결과
 INSTALLED = r'F:\hospi\roms\ps roms\Blood Omen - Legacy of Kain (USA)\Blood Omen - Legacy of Kain (USA).bin'
 NAME = 'BloodOmen_KR_' + VER
